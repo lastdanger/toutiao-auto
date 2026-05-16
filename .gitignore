@@ -1,0 +1,28 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+
+# 调试截图
+debug_screenshots/
+*.png
+*.jpg
+!cover.jpg
+!img1.jpg
+
+# IDE
+.vscode/
+.idea/
+
+# 敏感文件
+toutiao_cookies.json
+
+# 系统文件
+.DS_Store
+Thumbs.db
+
+# 临时调试文件
+toolbar_result.json
+draft_page.html
+screenshot_*.png
