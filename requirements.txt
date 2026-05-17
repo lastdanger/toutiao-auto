@@ -4,6 +4,7 @@
 
 # 核心依赖
 playwright>=1.40.0,<2.0.0
+playwright-stealth>=1.0.0
 
 # 调试/开发工具（可选）
 # beautifulsoup4>=4.12.0      # HTML 解析（未来可能用于内容清洗）

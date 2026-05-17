@@ -7,6 +7,7 @@ import logging
 from typing import Optional
 
 from playwright.async_api import async_playwright, Browser, BrowserContext, Page
+from playwright_stealth import Stealth
 
 from config import settings
 
@@ -57,6 +58,10 @@ class BrowserManager:
         )
 
         self.page = await self.context.new_page()
+
+        # 应用 stealth 补丁，隐藏自动化浏览器指纹
+        await Stealth().apply_stealth(self.page)
+
         return self.page
 
     async def close(self):
