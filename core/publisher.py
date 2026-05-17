@@ -10,7 +10,7 @@ from typing import List, Optional
 
 from playwright.async_api import Page
 
-from config import settings, SELECTORS
+from config import SELECTORS, settings
 from core.browser import BrowserManager
 from core.retry import retry
 from utils.cookie_manager import CookieManager

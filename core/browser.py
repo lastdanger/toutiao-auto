@@ -6,7 +6,8 @@ import asyncio
 import logging
 from typing import Optional
 
-from playwright.async_api import async_playwright, Browser, BrowserContext, Page
+from playwright.async_api import (Browser, BrowserContext, Page,
+                                  async_playwright)
 from playwright_stealth import Stealth
 
 from config import settings
