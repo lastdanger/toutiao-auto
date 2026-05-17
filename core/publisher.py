@@ -303,31 +303,90 @@ class ToutiaoPublisher:
 
         escaped_html = content.replace("\\", "\\\\").replace("`", "\\`").replace("$", "\\$")
 
+        # 优先尝试通过 ProseMirror API 注入（正确驱动内部状态）
         inject_js = f"""
         (() => {{
             const editor = document.querySelector('.ProseMirror');
-            if (!editor) return -1;
+            if (!editor) return -2;
+            
+            // 尝试通过 ProseMirror view 的 dispatch 正确插入内容
+            const pmView = editor._pmView || editor.pmView || editor.__vue__?.$editor?.view;
+            if (pmView && pmView.dispatch) {{
+                try {{
+                    const schema = pmView.state.schema;
+                    const tempDiv = document.createElement('div');
+                    tempDiv.innerHTML = `{escaped_html}`;
+                    // 使用 DOMParser 将 HTML 转为 ProseMirror 文档节点
+                    const parser = window.DOMParser?.fromSchema?.(schema);
+                    if (parser) {{
+                        const doc = parser.parse(tempDiv);
+                        const tr = pmView.state.tr.replaceWith(0, pmView.state.doc.content.size, doc.content);
+                        pmView.dispatch(tr);
+                        return pmView.state.doc.textContent.length;
+                    }}
+                }} catch(e) {{ console.warn('ProseMirror API 注入失败:', e); }}
+            }}
+            
+            // 检测框架（Vue/React），尝试触发受控组件更新
+            const vueApp = editor.__vue_app__ || editor.__vue__;
+            const reactFiber = editor._reactRootContainer || editor._reactInternals;
+            
+            // Fallback: 直接操作 DOM（内嵌 HTML）
             editor.innerHTML = '';
             const fragment = document.createDocumentFragment();
             const temp = document.createElement('div');
             temp.innerHTML = `{escaped_html}`;
             while (temp.firstChild) fragment.appendChild(temp.firstChild);
             editor.appendChild(fragment);
-            ['input', 'change'].forEach(t => editor.dispatchEvent(new Event(t, {{ bubbles: true }})));
-            setTimeout(() => editor.dispatchEvent(new Event('blur', {{ bubbles: true }})), 100);
+            
+            // 触发多种事件确保框架捕获变更
+            ['input', 'change', 'compositionend', 'focusout'].forEach(t => {{
+                editor.dispatchEvent(new Event(t, {{ bubbles: true }}));
+            }});
+            // 额外触发 blur 和 keyup 模拟真实用户输入
+            setTimeout(() => {{
+                editor.dispatchEvent(new FocusEvent('blur', {{ bubbles: true }}));
+                editor.dispatchEvent(new KeyboardEvent('keyup', {{ bubbles: true }}));
+            }}, 50);
+            
             return editor.innerText.length;
         }})()
         """
 
         try:
             char_count = await self.page.evaluate(inject_js)
+            if char_count == -2:
+                raise Exception("未找到 ProseMirror 编辑器")
             logger.info(f"✅ 正文已注入，字数: {char_count}")
             await asyncio.sleep(2)
         except Exception as e:
             logger.warning(f"⚠️ JS注入失败: {e}，尝试键盘输入...")
+            await editor.click(force=True)
+            await asyncio.sleep(0.3)
             await self.page.keyboard.press("Control+a")
             await asyncio.sleep(0.2)
-            await self.page.keyboard.type(content, delay=10)
+            # 键盘逐字输入备选路径
+            try:
+                await self.page.keyboard.type(content, delay=5)
+                logger.info("✅ 键盘输入完成")
+            except Exception as ke:
+                logger.error(f"❌ 键盘输入也失败: {ke}")
+
+        # 注入后触发 body 级别的焦点切换，确保框架完成状态更新
+        try:
+            await self.page.evaluate("""
+            () => {
+                const editor = document.querySelector('.ProseMirror');
+                if (editor) {
+                    editor.dispatchEvent(new FocusEvent('focus', { bubbles: true }));
+                    editor.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
+                }
+                document.body.click();
+            }
+            """)
+            await asyncio.sleep(0.5)
+        except Exception:
+            pass
 
         await self._save_screenshot("03_content_filled")
 
@@ -736,7 +795,9 @@ class ToutiaoPublisher:
         """保存到草稿箱"""
         logger.info("💾 保存草稿...")
 
-        # 保存前检查标题
+        # ============================================================
+        # Step 0: 保存前检查标题
+        # ============================================================
         logger.info("🔍 保存前最终检查标题...")
         try:
             title_input = await self.page.query_selector(
@@ -754,7 +815,9 @@ class ToutiaoPublisher:
         except Exception as e:
             logger.warning(f"⚠️ 最终标题检查失败: {e}")
 
-        # 触发 React 状态同步
+        # ============================================================
+        # Step 1: 触发 React 状态同步
+        # ============================================================
         logger.info("📝 触发 React 状态同步...")
         try:
             await self.page.evaluate("""
@@ -765,95 +828,197 @@ class ToutiaoPublisher:
                 if (editor) {
                     editor.dispatchEvent(new FocusEvent('blur', { bubbles: true }));
                     editor.dispatchEvent(new Event('input', { bubbles: true }));
+                    editor.dispatchEvent(new Event('compositionend', { bubbles: true }));
                 }
+                // 点击 body 确保所有焦点变化完成
+                document.body.click();
             }
             """)
-            logger.info("✅ 已触发 blur 事件")
+            logger.info("✅ 已触发 blur + compositionend 事件")
         except Exception as e:
             logger.warning(f"⚠️ blur 触发异常: {e}")
 
         await asyncio.sleep(2)
 
-        # 点击「预览」触发保存
-        logger.info("🔍 尝试点击「预览」触发保存...")
-        preview_clicked = False
-        for attempt in range(3):
+        # ============================================================
+        # Step 2: 方案A — 直接点击「存草稿」按钮（优先方案）
+        # ============================================================
+        draft_saved = False
+        draft_btn_clicked = False
+        
+        logger.info("🔍 方案A: 尝试直接点击「存草稿/保存草稿」按钮...")
+        draft_btn_selectors = [
+            'button:has-text("存草稿")',
+            'button:has-text("保存草稿")',
+            'button:has-text("保存为草稿")',
+            'button:has-text("草稿")',
+        ]
+        for selector in draft_btn_selectors:
             try:
-                preview_btn = await self.page.query_selector(
-                    'button:has-text("预览"):not(:has-text("发布"))'
-                )
-                if preview_btn and await preview_btn.is_visible():
+                btn = await self.page.query_selector(selector)
+                if btn and await btn.is_visible():
                     disabled = False
                     try:
-                        disabled = await preview_btn.is_disabled()
+                        disabled = await btn.is_disabled()
                     except Exception:
                         pass
                     if not disabled:
-                        await preview_btn.click(force=True)
-                        logger.info(f"✅ 已点击「预览」按钮 (尝试 {attempt + 1})")
-                        preview_clicked = True
-                        await asyncio.sleep(2)
+                        await btn.click(force=True)
+                        logger.info(f"✅ 已点击「{selector.split(chr(34))[1] if chr(34) in selector else '存草稿'}」按钮")
+                        draft_btn_clicked = True
                         break
             except Exception:
-                pass
-            await asyncio.sleep(1)
-
-        if preview_clicked:
+                continue
+        
+        if draft_btn_clicked:
             await asyncio.sleep(3)
-            await self._save_screenshot("07_preview_opened")
-            try:
-                close_btn = await self.page.query_selector(
-                    'button:has-text("关闭"), button:has-text("×"), [class*="close"]'
-                )
-                if close_btn and await close_btn.is_visible():
-                    await close_btn.click()
-                    logger.info("✅ 已关闭预览弹窗")
+            await self._save_screenshot("07_draft_btn_clicked")
+            
+            # 检查失败提示
+            failed = await self._check_save_failure()
+            if failed:
+                logger.warning("⚠️ 方案A 检测到保存失败，尝试方案B...")
+            else:
+                # 检查成功提示
+                for attempt in range(10):
+                    try:
+                        for pattern in ['草稿已保存', '已自动保存', '保存成功', '草稿保存成功']:
+                            indicator = await self.page.query_selector(f'text={pattern}')
+                            if indicator and await indicator.is_visible():
+                                logger.info(f"✅ 方案A 成功: 检测到 '{pattern}'")
+                                draft_saved = True
+                                break
+                    except Exception:
+                        pass
+                    if draft_saved:
+                        break
+                    
+                    # 检查 pgc_id
+                    if "pgc_id=" in self.page.url:
+                        logger.info("✅ 方案A 成功: URL 包含 pgc_id")
+                        draft_saved = True
+                        break
+                    
                     await asyncio.sleep(2)
-            except Exception:
-                pass
 
-        await self._save_screenshot("07_after_preview")
+        # ============================================================
+        # Step 3: 方案B — 点击「预览」间接触发自动保存（备选方案）
+        # ============================================================
+        if not draft_saved:
+            logger.info("🔍 方案B: 尝试点击「预览」触发自动保存...")
+            preview_clicked = False
+            for attempt in range(3):
+                try:
+                    preview_btn = await self.page.query_selector(
+                        'button:has-text("预览"):not(:has-text("发布"))'
+                    )
+                    if preview_btn and await preview_btn.is_visible():
+                        disabled = False
+                        try:
+                            disabled = await preview_btn.is_disabled()
+                        except Exception:
+                            pass
+                        if not disabled:
+                            await preview_btn.click(force=True)
+                            logger.info(f"✅ 已点击「预览」按钮 (尝试 {attempt + 1})")
+                            preview_clicked = True
+                            await asyncio.sleep(2)
+                            break
+                except Exception:
+                    pass
+                await asyncio.sleep(1)
 
-        # 等待保存确认
-        logger.info("⏳ 等待保存确认...")
-        for attempt in range(15):
-            try:
-                for pattern in ['草稿已保存', '已自动保存', '保存成功']:
-                    indicator = await self.page.query_selector(f'text={pattern}')
-                    if indicator and await indicator.is_visible():
-                        logger.info(f"✅ 检测到保存成功提示: '{pattern}'")
-                        await self._save_screenshot("08_draft_saved")
-                        return True
-            except Exception:
-                pass
+            if preview_clicked:
+                await asyncio.sleep(3)
+                await self._save_screenshot("07_preview_opened")
+                try:
+                    close_btn = await self.page.query_selector(
+                        'button:has-text("关闭"), button:has-text("×"), [class*="close"]'
+                    )
+                    if close_btn and await close_btn.is_visible():
+                        await close_btn.click()
+                        logger.info("✅ 已关闭预览弹窗")
+                        await asyncio.sleep(2)
+                except Exception:
+                    pass
 
-            try:
-                popups = await self.page.query_selector_all(
-                    '[class*="message"], [class*="toast"], [class*="notice"], [class*="tip"]'
-                )
-                for popup in popups:
-                    text = await popup.inner_text()
-                    if any(kw in text for kw in ['成功', '保存', '草稿']):
-                        logger.info(f"✅ 检测到弹窗提示: '{text}'")
-                        return True
-            except Exception:
-                pass
+                await self._save_screenshot("07_after_preview")
 
-            await asyncio.sleep(2)
+                # 检查失败提示
+                failed = await self._check_save_failure()
+                if failed:
+                    logger.warning("⚠️ 方案B 检测到保存失败")
 
-        # 检查 URL 是否包含 pgc_id
-        try:
-            import re
-            if "pgc_id=" in self.page.url:
-                pgc_match = re.search(r'pgc_id=(\d+)', self.page.url)
-                logger.info(f"✅ URL 包含 pgc_id={pgc_match.group(1)}")
-                return True
-        except Exception:
-            pass
+        # ============================================================
+        # Step 4: 统一等待保存确认（含失败检测）
+        # ============================================================
+        if not draft_saved:
+            logger.info("⏳ 等待保存确认（含失败检测）...")
+            for attempt in range(15):
+                # 先检测失败
+                failed = await self._check_save_failure()
+                if failed:
+                    logger.error(f"❌ 在第 {attempt + 1} 次检查时检测到保存失败")
+                    await self._save_screenshot("08_save_failed")
+                    return False
 
-        # 兜底等待
-        logger.info("⏳ 等待头条自动保存触发...")
-        await asyncio.sleep(10)
+                # 检测成功
+                try:
+                    for pattern in ['草稿已保存', '已自动保存', '保存成功', '草稿保存成功', '自动保存成功']:
+                        indicator = await self.page.query_selector(f'text={pattern}')
+                        if indicator and await indicator.is_visible():
+                            logger.info(f"✅ 检测到保存成功提示: '{pattern}'")
+                            draft_saved = True
+                            break
+                except Exception:
+                    pass
+
+                if draft_saved:
+                    break
+
+                # 检测弹窗/Toast
+                try:
+                    popups = await self.page.query_selector_all(
+                        '[class*="message"], [class*="toast"], [class*="notice"], [class*="tip"], '
+                        '[class*="snackbar"], [role="alert"]'
+                    )
+                    for popup in popups:
+                        text = await popup.inner_text()
+                        if any(kw in text for kw in ['成功', '保存', '草稿']):
+                            logger.info(f"✅ 检测到弹窗成功提示: '{text[:80]}'")
+                            draft_saved = True
+                            break
+                except Exception:
+                    pass
+
+                if draft_saved:
+                    break
+
+                # 检查 pgc_id
+                if "pgc_id=" in self.page.url:
+                    import re
+                    pgc_match = re.search(r'pgc_id=(\d+)', self.page.url)
+                    logger.info(f"✅ URL 包含 pgc_id={pgc_match.group(1)}")
+                    draft_saved = True
+                    break
+
+                await asyncio.sleep(2)
+
+        # ============================================================
+        # Step 5: 结果处理
+        # ============================================================
+        if draft_saved:
+            await self._save_screenshot("08_draft_saved")
+            return True
+
+        # 最终失败检测
+        final_failed = await self._check_save_failure()
+        if final_failed:
+            logger.error("❌ 最终检测确认保存失败")
+            await self._save_screenshot("08_save_failed_final")
+            return False
+
+        # 最终检查 pgc_id（兜底）
         try:
             if "pgc_id=" in self.page.url:
                 import re
@@ -863,9 +1028,59 @@ class ToutiaoPublisher:
         except Exception:
             pass
 
-        logger.info("ℹ️ 保存流程已完成")
-        await self._save_screenshot("08_draft_assume_saved")
-        return True
+        logger.warning("⚠️ 未检测到明确的保存成功或失败提示，视为保存失败")
+        await self._save_screenshot("08_save_unknown")
+        return False
+
+    async def _check_save_failure(self) -> bool:
+        """
+        检查页面上是否出现保存失败的提示
+
+        Returns:
+            True 表示检测到失败，False 表示未检测到失败
+        """
+        failure_patterns = [
+            '保存失败',
+            '发布失败',
+            '网络异常',
+            '网络错误',
+            '请稍后重试',
+            '操作失败',
+            '提交失败',
+            '内容不能为空',
+            '标题不能为空',
+            '参数错误',
+            '系统繁忙',
+            '服务器错误',
+            '请检查网络',
+        ]
+
+        try:
+            # 检查特定文本节点
+            for pattern in failure_patterns:
+                indicator = await self.page.query_selector(f'text={pattern}')
+                if indicator and await indicator.is_visible():
+                    logger.error(f"🔴 检测到失败提示: '{pattern}'")
+                    return True
+
+            # 检查弹窗/Toast 中的失败文本
+            popups = await self.page.query_selector_all(
+                '[class*="message"], [class*="toast"], [class*="notice"], [class*="tip"], '
+                '[class*="snackbar"], [role="alert"], [class*="error"]'
+            )
+            for popup in popups:
+                try:
+                    text = await popup.inner_text()
+                    for kw in ['失败', '错误', '异常', '不能为空']:
+                        if kw in text:
+                            logger.error(f"🔴 弹窗中检测到失败关键词: '{text[:80]}'")
+                            return True
+                except Exception:
+                    pass
+        except Exception as e:
+            logger.warning(f"⚠️ 失败检测异常: {e}")
+
+        return False
 
     # ============================================================
     # 直接发布
@@ -945,8 +1160,10 @@ class ToutiaoPublisher:
 
     async def _save_screenshot(self, name: str):
         """保存调试截图"""
-        if not settings.SCREENSHOT_ON_ERROR and "error" not in name:
-            return
+        # headless 模式下始终截图（便于远程调试），非 headless 模式只在错误时截图
+        if not settings.BROWSER_CONFIG["headless"]:
+            if not settings.SCREENSHOT_ON_ERROR and "error" not in name:
+                return
 
         self.screenshot_count += 1
         os.makedirs(settings.SCREENSHOT_DIR, exist_ok=True)
